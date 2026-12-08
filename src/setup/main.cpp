@@ -145,6 +145,31 @@ private:
 // Удаление
 // ---------------------------------------------------------------------------
 
+class ProductLock
+{
+    HANDLE handle = nullptr;
+
+public:
+    ~ProductLock() { if (handle) CloseHandle(handle); }
+
+    bool acquire(const std::string &productCode, bool perMachine, std::string &err)
+    {
+        std::string name = std::string(perMachine ? "Global\\XPSetup-Machine-" : "Global\\XPSetup-User-") +
+                           fsu::upper(productCode);
+        HANDLE mutex = CreateMutexW(nullptr, FALSE, fsu::widen(name).c_str());
+        DWORD result = GetLastError();
+        if (mutex && result != ERROR_ALREADY_EXISTS)
+        {
+            handle = mutex;
+            return true;
+        }
+        if (mutex) CloseHandle(mutex);
+        err = result == ERROR_ALREADY_EXISTS ? "Установка или удаление этого продукта уже выполняется."
+                                             : "Не удалось заблокировать продукт (Win32: " + std::to_string(result) + ").";
+        return false;
+    }
+};
+
 int runUninstall(const std::string &dir, const std::vector<std::string> &args)
 {
     InstallLog log;
@@ -169,6 +194,16 @@ int runUninstall(const std::string &dir, const std::vector<std::string> &args)
     std::string title = "Удаление " + log.name;
     if (!scr::init(title))
         return 1;
+    ProductLock lock;
+    InstallLog current;
+    if (!lock.acquire(log.productCode, log.perMachine, err) || !current.load(logPath, err) ||
+        current.productCode != log.productCode || current.perMachine != log.perMachine)
+    {
+        ui::error(title, err.empty() ? "Журнал установки изменился. Запустите удаление снова." : err);
+        scr::restore();
+        return 1;
+    }
+    log = std::move(current);
     int code = 0;
     if (ui::confirmUninstall(log))
     {
@@ -297,10 +332,10 @@ int installMode(const std::vector<std::string> &args)
     }
 
     // Один экземпляр на продукт.
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, fsu::widen("Local\\XPSetup-" + p.productCode).c_str());
-    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
+    ProductLock lock;
+    if (!lock.acquire(p.productCode, p.perMachine, err))
     {
-        ui::error(p.title(), "Программа установки " + p.name + " уже запущена.");
+        ui::error(p.title(), err);
         cleanup();
         return 1;
     }
@@ -383,8 +418,6 @@ int installMode(const std::vector<std::string> &args)
 
     cleanup();
     runAfterInstall(job);
-    if (mutex)
-        CloseHandle(mutex);
     return 0;
 }
 

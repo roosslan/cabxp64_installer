@@ -53,17 +53,24 @@ bool regGetString(HKEY root, const std::string &key, const std::string &name, st
     return true;
 }
 
-bool regSetString(HKEY key, const std::string &name, const std::string &value, DWORD type = REG_SZ)
+LONG regSetString(HKEY key, const std::string &name, const std::string &value, DWORD type = REG_SZ)
 {
     std::wstring v = fsu::widen(value);
     return RegSetValueExW(key, fsu::widen(name).c_str(), 0, type, (const BYTE *) v.c_str(),
-                          (DWORD) ((v.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+                          (DWORD) ((v.size() + 1) * sizeof(wchar_t)));
 }
 
-bool regSetDword(HKEY key, const std::string &name, DWORD value)
+LONG regSetDword(HKEY key, const std::string &name, DWORD value)
 {
     return RegSetValueExW(key, fsu::widen(name).c_str(), 0, REG_DWORD, (const BYTE *) &value,
-                          sizeof(value)) == ERROR_SUCCESS;
+                          sizeof(value));
+}
+
+std::string registryError(const std::string &operation, const std::string &target, LONG result)
+{
+    SetLastError(result);
+    return operation + ": " + target + " (Win32 " + std::to_string(result) + ")\n" +
+           fsu::lastErrorText();
 }
 
 // Директории от path вверх, которых ещё нет на диске (самая глубокая первой).
@@ -598,24 +605,24 @@ bool installConfig(InstallJob &job, InstallProgress *progress, std::string &err)
             if (std::find(job.log.keys.begin(), job.log.keys.end(), logged) == job.log.keys.end())
                 job.log.keys.push_back(logged);
         }
-        if (RegCreateKeyExW(root, fsu::widen(path).c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr,
-                            &key, nullptr) != ERROR_SUCCESS)
+        std::string target = r.root + "\\" + path;
+        LONG rc = RegCreateKeyExW(root, fsu::widen(path).c_str(), 0, nullptr, 0, KEY_SET_VALUE,
+                                  nullptr, &key, nullptr);
+        if (rc != ERROR_SUCCESS)
         {
-            err = "Программа установки не может создать раздел реестра\n" + r.root + "\\" + path;
+            err = registryError("RegCreateKeyExW", target, rc);
             xlog::error(err);
             return false;
         }
         std::string value = expandVars(r.value, job.installDir, p.perMachine);
-        bool ok;
         if (r.type == "REG_DWORD")
-            ok = regSetDword(key, r.name, (DWORD) strtoul(value.c_str(), nullptr, 0));
+            rc = regSetDword(key, r.name, (DWORD) strtoul(value.c_str(), nullptr, 0));
         else
-            ok = regSetString(key, r.name, value, r.type == "REG_EXPAND_SZ" ? REG_EXPAND_SZ : REG_SZ);
+            rc = regSetString(key, r.name, value, r.type == "REG_EXPAND_SZ" ? REG_EXPAND_SZ : REG_SZ);
         RegCloseKey(key);
-        if (!ok)
+        if (rc != ERROR_SUCCESS)
         {
-            err = "Программа установки не может записать значение реестра\n" + r.root + "\\" + path +
-                  "\\" + r.name;
+            err = registryError("RegSetValueExW", target + "\\" + r.name, rc);
             xlog::error(err);
             return false;
         }
@@ -684,10 +691,12 @@ bool installConfig(InstallJob &job, InstallProgress *progress, std::string &err)
     for (const char *name : {"DisplayName", "DisplayVersion", "Publisher", "InstallLocation", "DisplayIcon",
                              "UninstallString", "InstallDate", "EstimatedSize", "NoModify", "NoRepair"})
         if (!backupValue(job, root, arp, name, err)) return false;
-    if (RegCreateKeyExW(root, fsu::widen(uninstallKeyPath(p.productCode)).c_str(), 0, nullptr, 0,
-                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+    std::string target = std::string(p.perMachine ? "HKLM\\" : "HKCU\\") + arp;
+    LONG rc = RegCreateKeyExW(root, fsu::widen(arp).c_str(), 0, nullptr, 0,
+                             KEY_SET_VALUE, nullptr, &key, nullptr);
+    if (rc != ERROR_SUCCESS)
     {
-        err = "Программа установки не может зарегистрировать программу в системе";
+        err = registryError("RegCreateKeyExW", target, rc);
         xlog::error(err);
         return false;
     }
@@ -700,19 +709,31 @@ bool installConfig(InstallJob &job, InstallProgress *progress, std::string &err)
     char date[16];
     time_t t = time(nullptr);
     strftime(date, sizeof(date), "%Y%m%d", localtime(&t));
-    bool registered = true;
-    registered = regSetString(key, "DisplayName", p.name) && registered;
-    registered = regSetString(key, "DisplayVersion", p.version) && registered;
-    registered = regSetString(key, "Publisher", p.publisher) && registered;
-    registered = regSetString(key, "InstallLocation", job.installDir) && registered;
-    registered = regSetString(key, "DisplayIcon", icon) && registered;
-    registered = regSetString(key, "UninstallString", "\"" + uninst + "\" /uninstall") && registered;
-    registered = regSetString(key, "InstallDate", date) && registered;
-    registered = regSetDword(key, "EstimatedSize", (DWORD) dirSizeKb(job.log.files)) && registered;
-    registered = regSetDword(key, "NoModify", 1) && registered;
-    registered = regSetDword(key, "NoRepair", 1) && registered;
+    auto record = [&](const char *name, LONG result) {
+        if (result != ERROR_SUCCESS && rc == ERROR_SUCCESS)
+        {
+            rc = result;
+            err = registryError("RegSetValueExW", target + "\\" + name, result);
+        }
+    };
+    auto writeString = [&](const char *name, const std::string &value) {
+        if (rc == ERROR_SUCCESS) record(name, regSetString(key, name, value));
+    };
+    auto writeDword = [&](const char *name, DWORD value) {
+        if (rc == ERROR_SUCCESS) record(name, regSetDword(key, name, value));
+    };
+    writeString("DisplayName", p.name);
+    writeString("DisplayVersion", p.version);
+    writeString("Publisher", p.publisher);
+    writeString("InstallLocation", job.installDir);
+    writeString("DisplayIcon", icon);
+    writeString("UninstallString", "\"" + uninst + "\" /uninstall");
+    writeString("InstallDate", date);
+    writeDword("EstimatedSize", (DWORD) dirSizeKb(job.log.files));
+    writeDword("NoModify", 1);
+    writeDword("NoRepair", 1);
     RegCloseKey(key);
-    if (!registered) { err = "Не удалось записать регистрацию программы"; return false; }
+    if (rc != ERROR_SUCCESS) { xlog::error(err); return false; }
     guard.committed = true;
     job.transaction.reset();
     xlog::write(std::string("Регистрация: ") + (p.perMachine ? "HKLM\\" : "HKCU\\") +
