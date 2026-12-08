@@ -123,7 +123,8 @@ bool stageFolder(const SetupProject &p, const std::string &projectDir, const std
 // Сначала полностью собираем результат; затем публикуем только свои файлы.
 bool buildFolder(const SetupProject &p, const std::string &projectDir, const std::string &dir,
                  const std::string *stub, CabProgress *progress, BuildResult &result,
-                 std::vector<std::string> &layout, std::string &err)
+                 std::vector<std::string> &layout, std::string &err,
+                 const std::string &singleExe = {})
 {
     struct Temp {
         std::string path = fsu::makeTempDir();
@@ -144,6 +145,17 @@ bool buildFolder(const SetupProject &p, const std::string &projectDir, const std
     }
     std::vector<std::string> staged;
     if (!stageFolder(p, projectDir, stage.path, stub, progress, result, staged, err)) return false;
+    std::string stagedExe;
+    if (!singleExe.empty())
+    {
+        if (progress) progress->onStage("Один файл: " + fsu::baseName(singleExe));
+        std::vector<CabSource> files;
+        for (const auto &path : staged) files.push_back({path, fsu::baseName(path)});
+        CompressionSpec compression;
+        compression.type = CabCompression::None;
+        stagedExe = fsu::joinPath(stage.path, newGuid() + ".tmp");
+        if (!cabCreate(stagedExe, files, compression, progress, err, *stub)) return false;
+    }
     std::vector<std::string> names;
     for (const auto &path : staged) names.push_back(fsu::baseName(path));
     if (stub) names.push_back(kSetupExe);
@@ -176,9 +188,27 @@ bool buildFolder(const SetupProject &p, const std::string &projectDir, const std
         }
         else if (fsu::fileExists(dst) && !fsu::removeFile(dst)) { ok = false; break; }
     }
+    if (ok && !singleExe.empty())
+    {
+        // Замена EXE выполняется переименованием на том же томе.
+        std::string pending = singleExe + "." + newGuid() + ".tmp";
+        ok = CopyFileW(fsu::widen(stagedExe).c_str(), fsu::widen(pending).c_str(), TRUE) != FALSE;
+        if (ok)
+        {
+            ok = MoveFileExW(fsu::widen(pending).c_str(), fsu::widen(singleExe).c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+            if (!ok)
+            {
+                err = "Не удалось заменить " + singleExe + "\n" + fsu::lastErrorText();
+                fsu::removeFile(pending);
+            }
+        }
+        else
+            err = "Не удалось подготовить " + singleExe + "\n" + fsu::lastErrorText();
+    }
     if (!ok)
     {
-        err = "Не удалось опубликовать дистрибутив в " + dir;
+        if (err.empty()) err = "Не удалось опубликовать дистрибутив в " + dir;
         for (const auto &name : affected)
         {
             std::string dst = fsu::joinPath(dir, name), src = fsu::joinPath(backup.path, name);
@@ -389,24 +419,13 @@ static bool buildImpl(const SetupProject &p, const std::string &projectPath, con
     {
         std::string dir = p.mode == BuildMode::Both ? fsu::joinPath(out, "setup") : out;
         std::vector<std::string> layout;
-        if (!buildFolder(p, projectDir, dir, &stub, progress, result, layout, err))
+        std::string exe;
+        if (p.mode == BuildMode::Both) exe = fsu::joinPath(out, singleFileName(p));
+        if (!buildFolder(p, projectDir, dir, &stub, progress, result, layout, err, exe))
             return false;
         result.outputs.push_back(fsu::joinPath(dir, kSetupExe));
 
-        if (p.mode == BuildMode::Both)
-        {
-            if (progress)
-                progress->onStage("Один файл: " + singleFileName(p));
-            std::vector<CabSource> files;
-            for (const std::string &f : layout)
-                files.push_back({f, fsu::baseName(f)});
-            std::string exe = fsu::joinPath(out, singleFileName(p));
-            CompressionSpec none;
-            none.type = CabCompression::None;
-            if (!cabCreate(exe, files, none, progress, err, stub))
-                return false;
-            result.outputs.push_back(exe);
-        }
+        if (!exe.empty()) result.outputs.push_back(exe);
         return true;
     }
 

@@ -167,6 +167,33 @@ TEST(build_single_and_both)
     CHECK_EQ(r.outputs[1], t.file("proj\\dist\\one.exe"));
 }
 
+TEST(build_both_restores_folder_if_exe_is_locked)
+{
+    test::TempDir t;
+    SetupProject p = makeProject(t);
+    p.mode = BuildMode::Both;
+    p.singleFile = "one.exe";
+    const std::string project = t.file("proj\\p.xsp");
+    std::string err;
+    BuildResult r;
+    REQUIRE_OK(buildDistribution(p, project, fakeStub(), nullptr, r, err), err);
+    const std::string folderSif = t.file("proj\\dist\\setup\\setup.sif");
+    const std::string exe = r.outputs[1];
+    const std::string originalSif = test::readFile(folderSif);
+    const std::string originalExe = test::readFile(exe);
+    HANDLE lock = CreateFileW(fsu::widen(exe).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(lock != INVALID_HANDLE_VALUE);
+    p.version = "99.0";
+    const bool built = buildDistribution(p, project, fakeStub(), nullptr, r, err);
+    CloseHandle(lock);
+    CHECK(!built);
+    CHECK(err.find(exe) != std::string::npos);
+    CHECK(r.outputs.empty());
+    CHECK_EQ(test::readFile(folderSif), originalSif);
+    CHECK_EQ(test::readFile(exe), originalExe);
+}
+
 TEST(build_refuses_bad_input)
 {
     test::TempDir t;
